@@ -32,9 +32,8 @@
 | SSH | alias `pc` **did not exist** during first session — use `192.168.68.133` (or add alias) |
 | Zig | NOT installed → toolchain unpacked to `/tmp/lux/toolchain/zig` (0.17.1). **/tmp is wiped on reboot**; re-sync + rebuild with the one-liner in "Launch" |
 | NVENC API | driver 580.196.07 exposes **13.0**; FFmpeg n9 needs 13.1 → libavcodec NVENC unusable, direct SDK used |
-| Session | Hyprland; after a reboot it sits at the **COSMIC greeter** until the user logs in — capture needs the session |
 | GPU | **NVIDIA GeForce GTX 1070 (Pascal), 8 GB**, driver `580.196.07` — *not* a 1080 Ti |
-| Session | **Hyprland (Wayland)** + Xwayland; `pipewire` + `xdg-desktop-portal-hyprland` running |
+| Session | **Hyprland (Wayland)** + Xwayland; after a reboot it waits at the **COSMIC greeter** until you log in — capture needs an active session |
 | Display | single output **`HDMI-A-1`, 3440x1440@59.999**, Xiaomi Mi Monitor. **No eDP output exists.** |
 | Runtime dirs | `XDG_RUNTIME_DIR=/run/user/1000`, `WAYLAND_DISPLAY=wayland-1`, Hyprland instance `0aa6745f...` |
 | DRI | `/dev/dri/card1`, `/dev/dri/renderD128` (AMD iGPU on 29:00.0) |
@@ -130,6 +129,16 @@ and sends `kind=2 (idr_req)` after 8 consecutive damaged frames.
 ---
 
 ## Launch (final)
+
+Host bootstrap (only after a reboot, since `/tmp` is volatile):
+```sh
+cd ~/lux 2>/dev/null || cd /path/to/lux
+tar czf - --exclude=.zig-cache --exclude=reference --exclude=zig-out --exclude=.git . \
+  | ssh 192.168.68.133 'mkdir -p /tmp/lux/toolchain && tar xzf - -C /tmp/lux'
+ssh 192.168.68.133 'cd /tmp/lux/toolchain && curl -sL -o z.tar.xz \
+  https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz && tar xf z.tar.xz \
+  && mv zig-x86_64-linux-0.17.1 zig && rm z.tar.xz'
+```
 
 Host (desktop) — must run inside the graphical session:
 ```sh
