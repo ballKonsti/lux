@@ -16,6 +16,13 @@ var g_input_sock: ?wire.Udp = null;
 var g_input_dest: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
 var g_input_enabled: bool = true;
 
+fn sendIdrReq() void {
+    const sock = &(g_input_sock orelse return);
+    var buf: [@sizeOf(wire.VideoHdr)]u8 = undefined;
+    const req = wire.VideoHdr{ .kind = wire.Kind.idr_req };
+    _ = sock.send(wire.packVideo(&buf, req, "")) catch {};
+}
+
 fn frameFree(tag: ?*anyopaque) void {
     var f: ?*c.AVFrame = @ptrCast(@alignCast(tag));
     c.av_frame_free(&f);
@@ -326,6 +333,12 @@ fn runUdp(spec: []const u8, o: Opts) u8 {
     };
     sock.setRcvBuf(16 * 1024 * 1024);
     wire.log("listen: udp :{d}", .{port});
+    // bootstrap: without an IDR the decoder has no SPS/PPS after a mid-stream join
+    var bootstrap: u32 = 0;
+    while (bootstrap < 3) : (bootstrap += 1) {
+        sendIdrReq();
+        wire.sleepUs(150_000);
+    }
 
     const dec = g_dec.?;
     const pktbuf = gpa.alloc(u8, wire.MAX_PKT) catch return 1;
@@ -336,6 +349,7 @@ fn runUdp(spec: []const u8, o: Opts) u8 {
     var packets: u64 = 0;
     var bytes: u64 = 0;
     var par_used: u64 = 0;
+    var last_packet_us: u64 = start;
     var frames_dropped: u64 = 0;
     var damaged_streak: u32 = 0;
     var last_idr_req = start;
@@ -343,11 +357,19 @@ fn runUdp(spec: []const u8, o: Opts) u8 {
     while (true) {
         if (o.seconds > 0 and (wire.nowUs() - start) / 1_000_000 >= @as(u64, o.seconds)) break;
 
-        const n = sock.recvTimeout(pktbuf, 100) catch 0;
+        const n = sock.recvTimeout(pktbuf, 100) catch |e| {
+            wire.log("recv error: {s}", .{@errorName(e)});
+            return 1;
+        };
         if (n == 0) {
             g_pres.?.pump();
+            if (wire.nowUs() - last_packet_us > 1_000_000) {
+                wire.log("idle: no packets for {d} ms (rx so far {d})", .{ (wire.nowUs() - last_packet_us) / 1000, packets });
+                last_packet_us = wire.nowUs();
+            }
             continue;
         }
+        last_packet_us = wire.nowUs();
         packets += 1;
         bytes += n;
 
@@ -382,6 +404,11 @@ fn runUdp(spec: []const u8, o: Opts) u8 {
 
         g_pres.?.pump();
 
+        // keep asking while nothing decodes at all (mid-stream join)
+        if (g_frames == 0 and wire.nowUs() - last_idr_req > 400_000) {
+            sendIdrReq();
+            last_idr_req = wire.nowUs();
+        }
         if (damaged_streak >= 8 and wire.nowUs() - last_idr_req > 500_000) {
             var buf: [@sizeOf(wire.VideoHdr)]u8 = undefined;
             const req = wire.VideoHdr{ .kind = wire.Kind.idr_req };

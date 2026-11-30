@@ -5,98 +5,105 @@ const wire = @import("wire");
 pub const ui = wire.c;
 
 pub const Injector = struct {
-    fd: c_int = -1,
-    abs_ok: bool = false,
+    fd_ptr: c_int = -1,
+    fd_kbd: c_int = -1,
+
+    fn openDev(name: []const u8, is_pointer: bool) !c_int {
+        const fd = wire.c.open("/dev/uinput", wire.c.O_WRONLY | wire.c.O_NONBLOCK);
+        if (fd < 0) return error.UinputOpenFailed;
+
+        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_SYN));
+        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_KEY));
+
+        if (is_pointer) {
+            _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_REL));
+            _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_X));
+            _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_Y));
+            _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_WHEEL));
+            _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_HWHEEL));
+            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, @as(c_ulong, ui.BTN_LEFT));
+            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, @as(c_ulong, ui.BTN_RIGHT));
+            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, @as(c_ulong, ui.BTN_MIDDLE));
+            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, @as(c_ulong, ui.BTN_SIDE));
+            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, @as(c_ulong, ui.BTN_EXTRA));
+        } else {
+            var k: c_ulong = 1;
+            while (k <= ui.KEY_MAX) : (k += 1) {
+                _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, k);
+            }
+        }
+
+        var setup = std.mem.zeroes(ui.struct_uinput_setup);
+        const n = @min(name.len, setup.name.len - 1);
+        @memcpy(setup.name[0..n], name[0..n]);
+        setup.id.bustype = ui.BUS_VIRTUAL;
+        setup.id.vendor = 0x4C55;
+        setup.id.product = if (is_pointer) 0x0001 else 0x0002;
+        setup.id.version = 1;
+        if (ui.ioctl(fd, ui.UI_DEV_SETUP, &setup) < 0) return error.UinputSetupFailed;
+        if (ui.ioctl(fd, ui.UI_DEV_CREATE) < 0) return error.UinputCreateFailed;
+        return fd;
+    }
 
     pub fn init(screen_w: u32, screen_h: u32) !*Injector {
         const self = try std.heap.c_allocator.create(Injector);
         self.* = .{};
 
-        const fd = wire.c.open("/dev/uinput", wire.c.O_WRONLY | wire.c.O_NONBLOCK);
-        if (fd < 0) {
-            wire.log("uinput: cannot open /dev/uinput ({s}). Fix: sudo usermod -aG input $USER", .{wire.errnoStr()});
+        self.fd_ptr = openDev("lux-pointer", true) catch |e| {
+            wire.log("uinput: pointer device failed ({s}). Fix: sudo usermod -aG input $USER", .{@errorName(e)});
             return error.UinputOpenFailed;
-        }
-        self.fd = fd;
-
-        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_KEY));
-        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_REL));
-        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_ABS));
-        _ = ui.ioctl(fd, ui.UI_SET_EVBIT, @as(c_ulong, ui.EV_SYN));
-
-        var k: c_ulong = 1;
-        while (k <= ui.KEY_MAX) : (k += 1) {
-            _ = ui.ioctl(fd, ui.UI_SET_KEYBIT, k);
-        }
-        _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_X));
-        _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_Y));
-        _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_WHEEL));
-        _ = ui.ioctl(fd, ui.UI_SET_RELBIT, @as(c_ulong, ui.REL_HWHEEL));
-        _ = ui.ioctl(fd, ui.UI_SET_ABSBIT, @as(c_ulong, ui.ABS_X));
-        _ = ui.ioctl(fd, ui.UI_SET_ABSBIT, @as(c_ulong, ui.ABS_Y));
-
-        var absx = std.mem.zeroes(ui.struct_uinput_abs_setup);
-        absx.code = ui.ABS_X;
-        absx.absinfo.minimum = 0;
-        absx.absinfo.maximum = if (screen_w > 0) @intCast(screen_w) else 32767;
-        _ = ui.ioctl(fd, ui.UI_ABS_SETUP, &absx);
-        var absy = std.mem.zeroes(ui.struct_uinput_abs_setup);
-        absy.code = ui.ABS_Y;
-        absy.absinfo.minimum = 0;
-        absy.absinfo.maximum = if (screen_h > 0) @intCast(screen_h) else 32767;
-        _ = ui.ioctl(fd, ui.UI_ABS_SETUP, &absy);
-
-        var setup = std.mem.zeroes(ui.struct_uinput_setup);
-        const name = "lux-virtual-device";
-        @memcpy(setup.name[0..name.len], name);
-        setup.id.bustype = ui.BUS_USB;
-        setup.id.vendor = 0x4C55;
-        setup.id.product = 0x5831;
-        setup.id.version = 1;
-        if (ui.ioctl(fd, ui.UI_DEV_SETUP, &setup) < 0) {
-            wire.log("uinput: UI_DEV_SETUP failed: {s}", .{wire.errnoStr()});
-            return error.UinputSetupFailed;
-        }
-        if (ui.ioctl(fd, ui.UI_DEV_CREATE) < 0) {
-            wire.log("uinput: UI_DEV_CREATE failed: {s}", .{wire.errnoStr()});
-            return error.UinputCreateFailed;
-        }
-        _ = ui.ioctl(fd, ui.UI_SET_ABSBIT, @as(c_ulong, ui.ABS_X));
-        wire.log("uinput: virtual device created ({d}x{d})", .{ screen_w, screen_h });
+        };
+        self.fd_kbd = openDev("lux-keyboard", false) catch |e| {
+            wire.log("uinput: keyboard device failed ({s}) - keys disabled", .{@errorName(e)});
+            return error.UinputOpenFailed;
+        };
+        wire.log("uinput: lux-pointer + lux-keyboard created ({d}x{d})", .{ screen_w, screen_h });
         return self;
     }
 
-    pub fn emit(self: *Injector, ev_type: u16, code: u16, value: i32) void {
+    fn emitFd(fd: c_int, ev_type: u16, code: u16, value: i32) void {
+        if (fd < 0) return;
         var ev = std.mem.zeroes(ui.struct_input_event);
         ev.type = ev_type;
         ev.code = code;
         ev.value = value;
-        _ = wire.c.write(self.fd, &ev, @sizeOf(ui.struct_input_event));
+        _ = wire.c.write(fd, &ev, @sizeOf(ui.struct_input_event));
+    }
+
+    pub fn emit(self: *Injector, ev_type: u16, code: u16, value: i32) void {
+        if (ev_type == ui.EV_KEY and code < 0x100) {
+            emitFd(self.fd_kbd, ev_type, code, value);
+        } else if (ev_type == ui.EV_KEY) {
+            emitFd(self.fd_ptr, ev_type, code, value);
+        } else {
+            emitFd(self.fd_ptr, ev_type, code, value);
+        }
     }
 
     pub fn syn(self: *Injector) void {
-        self.emit(ui.EV_SYN, ui.SYN_REPORT, 0);
+        emitFd(self.fd_ptr, ui.EV_SYN, ui.SYN_REPORT, 0);
+        emitFd(self.fd_kbd, ui.EV_SYN, ui.SYN_REPORT, 0);
     }
 
     /// Applies one wire input event.
     pub fn apply(self: *Injector, h: wire.InputHdr) void {
         switch (h.evt) {
-            wire.Evt.key => self.emit(ui.EV_KEY, h.code, h.value),
-            wire.Evt.rel => self.emit(ui.EV_REL, h.code, h.value),
-            wire.Evt.btn => self.emit(ui.EV_KEY, h.code, h.value),
-            wire.Evt.scroll => {
-                if (h.code == 1) self.emit(ui.EV_REL, ui.REL_HWHEEL, h.value) else self.emit(ui.EV_REL, ui.REL_WHEEL, h.value);
+            wire.Evt.key => {
+                emitFd(self.fd_kbd, ui.EV_KEY, h.code, h.value);
+                emitFd(self.fd_kbd, ui.EV_SYN, ui.SYN_REPORT, 0);
+                return;
             },
-            wire.Evt.abs => self.emit(ui.EV_ABS, h.code, h.value),
+            wire.Evt.rel => emitFd(self.fd_ptr, ui.EV_REL, h.code, h.value),
+            wire.Evt.btn => emitFd(self.fd_ptr, ui.EV_KEY, h.code, h.value),
+            wire.Evt.scroll => {
+                if (h.code == 1)
+                    emitFd(self.fd_ptr, ui.EV_REL, ui.REL_HWHEEL, h.value)
+                else
+                    emitFd(self.fd_ptr, ui.EV_REL, ui.REL_WHEEL, h.value);
+            },
+            wire.Evt.abs => emitFd(self.fd_ptr, ui.EV_ABS, h.code, h.value),
             else => {},
         }
-        self.syn();
-    }
-
-    pub fn deinit(self: *Injector) void {
-        if (self.fd >= 0) {
-            _ = ui.ioctl(self.fd, ui.UI_DEV_DESTROY, 0);
-            _ = wire.c.close(self.fd);
-        }
+        emitFd(self.fd_ptr, ui.EV_SYN, ui.SYN_REPORT, 0);
     }
 };

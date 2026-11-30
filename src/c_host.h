@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 
 #include <linux/input.h>
@@ -29,3 +30,5 @@
 #include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+
+

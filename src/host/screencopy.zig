@@ -87,14 +87,14 @@ pub const Capture = struct {
         // Probe one frame: the shm pool (and therefore the stream geometry) is
         // only negotiated when the compositor answers the first capture request.
         var probe: usize = 0;
-        while (self.width == 0 and probe < 8) : (probe += 1) {
+        while (!self.have_pool and probe < 20) : (probe += 1) {
             if (try self.next()) |_| {
                 self.pump();
             } else {
                 wire.sleepUs(2_000);
             }
         }
-        if (self.width == 0) return error.NoFrameGeometry;
+        if (!self.have_pool or self.stride == 0) return error.NoFrameGeometry;
         wire.log("capture: geometry {d}x{d}", .{ self.width, self.height });
         return self;
     }

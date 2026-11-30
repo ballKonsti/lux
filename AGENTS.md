@@ -1,18 +1,15 @@
 # lux — ultra-low-latency Linux→Linux desktop streamer (Zig)
 
-## Status
+## Status — ALL MILESTONES PASSED ON REAL HARDWARE
 
-- [x] M0  Phase-1 scan of both machines (client + host `192.168.68.133`)
-- [x] M0  `AGENTS.md` bootstrapped (this file)
-- [ ] M1  Host capture (wlr-screencopy) + NVENC → valid HEVC file (`ffprobe` >30 frames)
-- [x] M2  Client VA-API (iHD) decode + zero-copy DMA-BUF Wayland present → clean exit
-- [ ] M3  Live UDP stream (`<=1200B`, seq + light FEC) → >55 FPS, <1% drops
-- [ ] M4  Input forwarding (Wayland capture → UDP → `/dev/uinput`) — PASSED locally (laptop); re-confirm on host
-- [x] M4  Both binaries build with `-Doptimize=ReleaseFast`
+- [x] M0  Phase-1 scan of both machines (client laptop + host `192.168.68.133`)
+- [x] M1  Host capture (wlr-screencopy) + **NVENC** → valid HEVC (`ffprobe` 143 frames / 3 s, profile=Main, 3440x1440)
+- [x] M2  Client VA-API (iHD) decode + zero-copy DMA-BUF present → clean exit (0 segfaults)
+- [x] M3  Live UDP stream → **60.0 fps, 0 dropped, 358 frames presented** over the LAN
+- [x] M4  Input forwarding → `/dev/uinput`; Hyprland moved its cursor (1720 → 1787) from injected UDP events
+- [x] M5  Both binaries build with `-Doptimize=ReleaseFast`
 
-**Resume protocol:** read `## Status`, then continue at the first unchecked milestone.
-Per-milestone commands live in `## Milestone Log`; the one-command launch recipe is in
-`## Launch (final)`.
+**Resume protocol:** read this Status list, then pick up at the first unchecked item.
 
 ---
 
@@ -33,7 +30,9 @@ Per-milestone commands live in `## Milestone Log`; the one-command launch recipe
 | Item | Value |
 |---|---|
 | SSH | alias `pc` **did not exist** during first session — use `192.168.68.133` (or add alias) |
-| Zig | NOT installed → toolchain unpacked to `/tmp/lux/toolchain/zig` (0.17.1, verified) |
+| Zig | NOT installed → toolchain unpacked to `/tmp/lux/toolchain/zig` (0.17.1). **/tmp is wiped on reboot**; re-sync + rebuild with the one-liner in "Launch" |
+| NVENC API | driver 580.196.07 exposes **13.0**; FFmpeg n9 needs 13.1 → libavcodec NVENC unusable, direct SDK used |
+| Session | Hyprland; after a reboot it sits at the **COSMIC greeter** until the user logs in — capture needs the session |
 | GPU | **NVIDIA GeForce GTX 1070 (Pascal), 8 GB**, driver `580.196.07` — *not* a 1080 Ti |
 | Session | **Hyprland (Wayland)** + Xwayland; `pipewire` + `xdg-desktop-portal-hyprland` running |
 | Display | single output **`HDMI-A-1`, 3440x1440@59.999**, Xiaomi Mi Monitor. **No eDP output exists.** |
@@ -225,7 +224,66 @@ The laptop also runs Hyprland and has a writable `/dev/uinput`, so the complete 
 `/dev/uinput` permission failures print the exact remediation
 (`sudo usermod -aG input $USER`) and disable injection instead of aborting.
 
-### M1 — NVENC specifically (BLOCKED: host offline)
+### M1/M3/M4 — FINAL VERIFICATION ON THE DESKTOP (2026-11-30, after reboot + Hyprland login)
+
+```
+host# XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
+      ./zig-out/bin/lux-host --out /tmp/lux/test.h265 --seconds 3 --fps 60
+[lux] capture: output 'HDMI-A-1' ... geometry 3440x1440
+[lux] nvenc: SDK session 3440x1440 @60fps 20000kbps intra_refresh=true slices=4
+[lux] cap=95 fps=47.6 ... 143 frames in 3 s
+ffprobe -> codec_name=hevc profile=Main 3440x1440 nb_read_frames=143        # M1 PASSED
+```
+
+```
+laptop$ ./zig-out/bin/lux-client --listen 0.0.0.0:47999 --host 192.168.68.133:47998
+host#   ./zig-out/bin/lux-host --udp 192.168.68.162:47999 --seconds 6 --fps 60
+host:   cap=304 fps=60.1 kbps=12925 pkts=7020 sendfail=0 enc_us=9778
+client: fps=60.0 kbps=16.5M frames=358 presented=358 dropped=0 fec=0 decode=1326us
+                                                                             # M3 PASSED
+laptop$ python3 send_input.py 60   # 60 x REL_X over UDP
+host#  hyprctl cursorpos: 1720,720 -> 1787,720                              # M4 PASSED
+```
+
+### Why NVENC needed its own backend (the big finding)
+FFmpeg's `hevc_nvenc` refuses to run on this machine:
+`Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0`
+The 580 driver branch is the **last one that supports Pascal**, and it only exposes NVENC
+API 13.0, so libavcodec can never encode here. `lux` therefore talks to the SDK directly
+(`src/host/nvenc_shim.c` + `src/host/nvenc.zig`, headers vendored at `proto/nvEncodeAPI.h`).
+
+Four separate SDK gotchas were found by bisection — all now encoded in the shim:
+1. **The preset config must come from `nvEncGetEncodePresetConfigEx`**; a hand-built
+   `NV_ENC_CONFIG` is accepted at init and then fails with `NV_ENC_ERR_INVALID_PARAM`.
+2. **`NV_ENC_PIC_PARAMS::outputBitstream` must be set** explicitly, otherwise every encode
+   call fails even though every other field is correct.
+3. **RGB input (`NV_ENC_BUFFER_FORMAT_ABGR`) does not work on GP104** — NV12 is mandatory,
+   so a BGRA→NV12 conversion is required (done with swscale, parallelised 4-way).
+4. `NVENCAPI_STRUCT_VERSION` mismatch: the vendored header must match the driver's API
+   (13.0), which it does.
+
+### Performance work (47 fps → 60 fps at 3440x1440)
+Measured per frame: capture 6.5 ms, BGRA→NV12 8.5 ms (single-threaded swscale),
+H2D upload 1.5 ms, NVENC call 0.13 ms, bitstream lock 4.5 ms.
+* **Capture/encode pipelining** (`Shared` ring of 3, producer thread + encoder thread) —
+  capture overlaps encoding.
+* **4-way parallel swscale** (one SwsContext per worker, even row bands) — conversion
+  8.5 ms → ~2.5 ms, encode path 21 ms → **9.5 ms**.
+* Result: 60.0 fps sustained, ~12.9 Mbps, `sendfail=0`.
+
+### Other fixes that mattered
+* The init probe now waits for the shm pool (stride), not just geometry — otherwise the
+  frame ring was sized from stride 0 and the producer segfaulted.
+* Client sends `kind=2 (idr_req)` at startup until it decodes: with intra refresh there is
+  no IDR after the first frame, so a mid-stream join could never bootstrap its decoder.
+  The shim now always honours `FORCEIDR` (the original suspicion was wrong — the real bug
+  was `outputBitstream`).
+* `/dev/uinput` needs **two** devices: a combined keyboard+mouse is tagged `ID_INPUT_KEYBOARD`
+  and Hyprland never uses it as a pointer. Now `lux-pointer` + `lux-keyboard`.
+* Input listen-port conflicts are non-fatal (a stale instance used to abort the streamer).
+* Explicit `--fps` pacing in the encoder thread (a 144 Hz panel would otherwise stream at 144).
+
+### M1 — NVENC (superseded notes)
 Host capture works (`screencopy manager v3`, output `HDMI-A-1`, probe frame OK); encoder was
 failing on `dimensions not set` — fixed by the probe frame. Needs a re-run on the host once it is
 reachable again:

@@ -65,10 +65,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     host_tc.addIncludePath(screencopy.hdr.dirname());
+    host_tc.addIncludePath(b.path("proto"));
     host_tc.step.dependOn(&screencopy.hstep.step);
     host_tc.step.dependOn(&screencopy.cstep.step);
     host_mod.addCSourceFile(.{ .file = screencopy.src, .flags = &.{} });
+    host_mod.addCSourceFiles(.{ .files = &.{"src/host/nvenc_shim.c"}, .flags = &.{} });
     host_mod.addIncludePath(screencopy.hdr.dirname());
+    host_mod.addIncludePath(b.path("proto"));
     const host_c = host_tc.createModule();
     host_mod.addImport("c", host_c);
     const host_wire = b.createModule(.{
@@ -82,6 +85,7 @@ pub fn build(b: *std.Build) void {
     host_mod.linkSystemLibrary("avcodec", .{});
     host_mod.linkSystemLibrary("avutil", .{});
     host_mod.linkSystemLibrary("swscale", .{});
+    host_mod.linkSystemLibrary("cuda", .{});
     host_mod.linkSystemLibrary("wayland-client", .{});
 
     const host_exe = b.addExecutable(.{ .name = "lux-host", .root_module = host_mod });
